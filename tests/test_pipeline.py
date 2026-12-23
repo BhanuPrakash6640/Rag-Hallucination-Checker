@@ -229,3 +229,12 @@ def test_read_document_reads_docx_and_explains_bad_files():
     for name, data in [("a.docx", b"junk"), ("a.pdf", b"junk"), ("a.txt", b"  "), ("a.exe", b"x")]:
         with pytest.raises(ValueError):
             read_document(name, data)
+
+
+def test_web_app_makes_no_api_calls():
+    from pathlib import Path
+
+    source = (Path(__file__).parent.parent / "app.py").read_text(encoding="utf-8")
+    assert "LocalGenerator" in source
+    for name in ("openai", "llm_base_url", "llm_api_key"):
+        assert name not in source

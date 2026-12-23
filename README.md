@@ -3,28 +3,29 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![PyTorch CUDA](https://img.shields.io/badge/PyTorch-CUDA%2012.4-green.svg)](https://pytorch.org/)
 
-A fast, low-cost fact-checker for AI chatbots answering from documents (RAG). It segments every answer into atomic claims, verifies each claim against source passages with a compact Natural Language Inference (NLI) model, and flags unsupported statements in milliseconds instead of the seconds and high token costs required by LLM judges.
+**Is the AI's answer true?** Add your documents and ask a question. A small AI model answers, then every claim in the answer is checked against what your documents really say.
+
+Everything runs locally: the search, the AI that answers and the checker. The web app uses no API, no key and no outside AI service.
+
+![Checking a wrong answer: one claim is supported and two are contradicted, each numbered to match a sentence in the document](docs/screenshots/01_check_any_answer.png)
+
+Each claim is marked **supported**, **contradicted** or **not in your documents**, and its number points to the matching sentence. Here the policy gives 10 days of sick leave and no carry-over, so both mistakes are caught.
+
+### Ask a question
+
+![Asking a question: the AI's answer has two claims and both are supported by the document](docs/screenshots/02_ask_documents.png)
+
+You can also paste an answer from any other AI and check that. More detail is in the [demo walkthrough](DEMO_WALKTHROUGH.md).
+
+### How it works
 
 ```
-Question ──► Retriever (FAISS) ──► LLM writes answer ──► Hallucination checker ──► answer with ✅ / ⚠️ / ❌ per claim
-                                                          1. split into claims
-                                                          2. pick best evidence windows
-                                                          3. NLI model: supported? contradicted?
-                                                          4. number check
+Question ──► search your documents ──► local AI writes an answer ──► checker ──► verdict for each claim
+              (MiniLM + FAISS)          (Qwen2.5-0.5B)                 1. split the answer into claims
+                                                                       2. pick the best evidence sentences
+                                                                       3. NLI model: supported or contradicted?
+                                                                       4. check that the numbers match
 ```
-
-![Demo Preview](docs/screenshots/01_check_any_answer.png)
-
-> 📸 **Visual Walkthrough:** See [DEMO_WALKTHROUGH.md](DEMO_WALKTHROUGH.md) for full interactive screenshots and end-to-end RAG verification walkthroughs.
-
-**Example.** Source: *"Unused paid leave does not carry over to the next year. Employees receive 10 days of sick leave."*
-Answer: *"You get 18 paid leave days, and unused days carry over. You also get 12 days of sick leave."*
-
-| Claim | Verdict |
-|---|---|
-| You get 18 paid leave days. | ✅ Supported |
-| Unused days carry over. | ❌ Contradicted |
-| You also get 12 days of sick leave. | ⚠️ Not in sources (number 12 not found) |
 
 ---
 
@@ -47,18 +48,20 @@ pip install -r requirements.txt
 copy .env.example .env      # Windows   (Mac/Linux: cp .env.example .env)
 ```
 
-**Pick an LLM** for writing answers (only needed for the "Ask the documents" part):
+**The web app needs no API, key or server.** The AI that writes answers (`Qwen2.5-0.5B-Instruct`) and the models that search and check all run inside the app. Change the writer with `LOCAL_LLM` in `.env`.
+
+The command-line `ask.py` and the optional LLM judge in `evaluate.py` can use an LLM server instead:
 
 - **Ollama (free, offline, default):** install from https://ollama.com, then run `ollama pull llama3.2:3b`. No changes to `.env` needed.
 - **Groq (free tier, very fast):** get a key at https://console.groq.com and fill in Option B in `.env`.
 - **OpenAI:** fill in Option C in `.env`.
 
-The first run downloads the NLI model (~700 MB) and embedding model (~90 MB) from Hugging Face.
+The first run downloads the answer model (~1 GB), the NLI model (~700 MB) and the embedding model (~90 MB) from Hugging Face. After that they load from disk.
 
 ## 2. Run it
 
 ```bash
-python -m pytest              # 29 quick tests, no downloads needed
+python -m pytest              # 30 quick tests, no downloads needed
 python build_index.py         # index the sample documents in data/docs
 streamlit run app.py          # open the demo in your browser
 python ask.py "How many paid leave days do I get?"   # or use the terminal
@@ -66,21 +69,21 @@ python ask.py "How many paid leave days do I get?"   # or use the terminal
 
 The web app is one page:
 1. **Add your documents:** upload PDF, Word, `.txt` or `.md` files, or paste text. They stay in memory for your browser session, are not saved to disk, and are not shared with other visitors. A set of sample HR policies is there for a quick try.
-2. **Ask a question or check an answer:** ask about your documents, or paste an answer you got from any AI. Questions use the LLM set in `.env`; if it is not reachable, the app quotes the best-matching sentences instead. If that LLM is a cloud one (Groq, OpenAI), the retrieved passages are sent to it.
-3. **Read the result:** each claim is marked as supported, contradicted or not in your documents, with the passage it was compared to.
+2. **Ask a question:** a small AI model inside the app answers from your documents. You can also paste an answer from another AI and check that.
+3. **Read the result:** each claim is marked as supported, contradicted or not in your documents, and numbered to match the sentence in your document that it was compared to.
 
 On Windows, `start.bat` starts the app and opens the browser.
 
 `build_index.py` and `ask.py` still work on a folder: `python build_index.py --docs your_folder`.
 
-## 3. Evaluate it (the part that makes this a real project)
+## 3. Benchmark
 
 We use **RAGTruth**, a public dataset of ~18,000 LLM answers where humans marked every hallucinated span.
 
 ```bash
 git clone https://github.com/ParticleMedia/RAGTruth.git data/RAGTruth
 
-# your checker: 300 test answers, threshold tuned on 300 train answers
+# the checker: 300 test answers, threshold tuned on 300 train answers
 python evaluate.py --method checker --limit 300 --tune 300
 
 # rule-only ablation: flag claims whose numbers are absent from the source (no ML model)
@@ -96,7 +99,7 @@ python evaluate.py --method judge --limit 300 --price-in 0.15 --price-out 0.60
 
 Each run prints precision, recall, F1, AUROC, a 95% bootstrap confidence interval for F1/AUROC, trivial reference baselines (all-positive F1 and majority-class accuracy), per-task scores (QA / Summary / Data2txt), latency (mean, p50, p95), and for the judge, cost per 1,000 answers. Full results are saved in `results/`.
 
-**Fill this table with your own runs. It is the headline of your report and resume:**
+Results on 300 test answers:
 
 | Method | F1 | AUROC | Latency p50 | Cost / 1k answers |
 |---|---|---|---|---|
@@ -118,7 +121,7 @@ Each run prints precision, recall, F1, AUROC, a 95% bootstrap confidence interva
 
 *Hardware: NVIDIA GeForce RTX 3050 Laptop GPU (4 GB VRAM), CUDA 12.4, Intel Core i5-12450H.*
 
-A finding reproduced by `python evaluate.py --method numbers --limit 300` (saved in `results/numbers_*.json`): **the number check alone** (no ML model at all) flags answers with **70.0% precision at 30.1% recall** (F1 0.421, AUROC 0.622, p50 4.7 ms) on the same 300-answer test sample whose hallucination rate is 31%. Cheap rules catch a meaningful share of hallucinations, which is a good point to discuss in your report. (The checker now gives missing-number claims risk = 1.0 so a rule violation is never lost when a tuned threshold is applied; the saved results in `results/` with timestamps from 29 Oct predate that small fix.)
+A finding reproduced by `python evaluate.py --method numbers --limit 300` (saved in `results/numbers_*.json`): **the number check alone** (no ML model at all) flags answers with **70.0% precision at 30.1% recall** (F1 0.421, AUROC 0.622, p50 4.7 ms) on the same 300-answer test sample whose hallucination rate is 31%. Cheap rules catch a meaningful share of hallucinations. (The checker now gives missing-number claims risk = 1.0 so a rule violation is never lost when a tuned threshold is applied; the saved results in `results/` with timestamps from 29 Oct predate that small fix.)
 
 ## 4. Error analysis
 
@@ -138,9 +141,9 @@ Analysis of answers from the checker benchmark runs (`results/*_rows.jsonl`) whe
 ```
 hallcheck/
   config.py      all settings (read from .env)
-  loader.py      read .txt/.md/.pdf files, cut into overlapping chunks, save uploads
+  loader.py      read .txt/.md/.pdf/.docx files, cut into overlapping chunks, save uploads
   retriever.py   sentence embeddings + FAISS search
-  generator.py   answer writing with any OpenAI-compatible LLM + offline extractive fallback
+  generator.py   answer writing: local model for the app, quoting fallback, optional LLM server
   claims.py      STEP 1: split answer into claims, skip filler and "I don't know"
   nli.py         STEP 2: NLI model wrapper (entailment / contradiction / neutral)
   numbers.py     STEP 3: catch numbers/dates that are not in the sources
@@ -148,7 +151,7 @@ hallcheck/
   judge.py       LLM-as-judge baseline
   metrics.py     precision / recall / F1 / AUROC / bootstrap CI written out by hand
   pipeline.py    retrieve -> generate -> check (dependencies injectable for tests)
-app.py           Streamlit demo: check / ask / documents tabs, offline fallback, JSON export
+app.py           the web app (Streamlit)
 ask.py           terminal demo
 build_index.py   build the search index
 evaluate.py      RAGTruth benchmark: checker, number-only ablation, LLM judge
@@ -157,7 +160,7 @@ results/         saved benchmark reports + per-answer JSONL rows
 data/docs/       sample company policy documents (fictional company)
 ```
 
-## 6. Design decisions (be ready to explain these in interviews)
+## 6. Design decisions
 
 - **Claim-level, not answer-level.** One wrong sentence in a correct answer is the most common failure. Checking claims shows exactly which part is wrong.
 - **NLI model instead of an LLM judge.** A DeBERTa NLI model has ~0.2B parameters versus 8B+ for an LLM. It runs locally, costs nothing per call, and returns probabilities you can threshold.
@@ -166,11 +169,13 @@ data/docs/       sample company policy documents (fictional company)
 - **Skipping abstentions.** "The documents don't mention this" is the correct behaviour, not a hallucination.
 - **Threshold tuned on train, reported on test.** Never tune on the test set.
 
-## 7. Known limitations (good material for your "future work" section)
+## 7. Known limitations
 
 - Claims that combine facts from two far-apart sentences may be marked unsupported.
 - Correct arithmetic ("18 + 10 = 28 days in total") is flagged by the number check because 28 is not in the source.
 - Rule-based claim splitting can miss pronouns ("It costs Rs. 500"). `claims.llm_extract_claims` is a more accurate, slower alternative.
+- The answer model is small, so it can be wrong. The checker is there to catch that, but it makes mistakes too (see the benchmark).
+- Scanned PDFs need OCR first.
 - English only. Hindi/Telugu would need a multilingual NLI model such as `MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7`.
 
 ## 8. Ideas to go further

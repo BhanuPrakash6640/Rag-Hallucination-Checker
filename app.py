@@ -8,11 +8,14 @@ import copy
 import hashlib
 import html
 import json
+import logging
+import re
 
 import streamlit as st
 
 from hallcheck.config import Settings
 from hallcheck.loader import load_documents, read_document
+from hallcheck.text_utils import keywords, split_sentences, word_count
 from hallcheck.verifier import CONTRADICTED, SKIPPED, SUPPORTED, UNSUPPORTED, HallucinationChecker
 
 st.set_page_config(page_title="RAG Hallucination Checker", page_icon="🔎", layout="wide")
@@ -23,8 +26,8 @@ LABELS = {
     UNSUPPORTED: "Not in your documents",
     SKIPPED: "Not a factual claim",
 }
-ASK, CHECK = "Ask a question", "Check an answer I have"
-ENGINE_AUTO, ENGINE_LLM, ENGINE_OFFLINE = "Automatic", "AI model only", "Quote my documents (offline)"
+ASK, CHECK = "Ask a question", "Check another AI's answer"
+ENGINE_AI, ENGINE_QUOTE = "AI model inside this app", "No AI, just show the matching passage"
 SAMPLE_QUESTION = "How many paid leave days do I get, and do unused days carry over?"
 SAMPLE_ANSWER = (
     "You get 18 paid leave days per year, and unused days carry over to next year. "
@@ -72,14 +75,21 @@ CSS = """
 .mark.contradicted {background: #FCE1E1; text-decoration: underline wavy #BE2B37;}
 .mark.unsupported {background: #FFEFC4; text-decoration: underline dashed #946000;}
 .mark.skipped {color: #5A6680;}
-.claim {padding: 1rem 0 1.1rem; border-bottom: 1px solid #D5DCE8;}
-.claim:last-child {border-bottom: 0;}
-.claim .tag {font-weight: 600; font-size: .92rem;}
 .t-supported {color: #17623F;} .t-contradicted {color: #A61F2B;} .t-unsupported {color: #7A4F00;} .t-skipped {color: #5A6680;}
-.claim .text {font-weight: 600; font-size: 1.05rem; margin-top: .1rem;}
-.claim .why {color: #46536E; font-size: .95rem; margin-top: .2rem;}
-.claim .quote {background: #EDF1F7; padding: .7rem .9rem; margin-top: .6rem; font-size: .97rem; line-height: 1.55; border-radius: 3px;}
-.claim .file {display: block; color: #46536E; font-size: .87rem; margin-top: .35rem; overflow-wrap: anywhere;}
+.num {display: inline-block; min-width: 1.35em; padding: 0 .3em; margin: 0 .3em; border-radius: 3px; color: #fff;
+      font-size: .78rem; font-weight: 700; line-height: 1.5; text-align: center; vertical-align: .12em;}
+.n-supported {background: #1D7A50;} .n-contradicted {background: #BE2B37;} .n-unsupported {background: #946000;}
+.note-row {display: flex; gap: .4rem; padding: .55rem 0; border-top: 1px solid #D5DCE8; line-height: 1.5;}
+.note-row .num {flex: none; align-self: flex-start; margin: .15em .2em 0 0;}
+
+/* quoted passages */
+.pages {display: grid; gap: 1rem; margin: .6rem 0 1rem;}
+.page {border: 1px solid #C9D2E0; border-radius: 4px; overflow: hidden;}
+.page .name {background: #EDF1F7; border-bottom: 1px solid #C9D2E0; padding: .55rem 1.2rem; font-weight: 600; font-size: .95rem; overflow-wrap: anywhere;}
+.page .body {padding: 1.1rem 1.2rem; font-size: 1.05rem; line-height: 1.85; max-width: 76ch; color: #56627C;}
+.page mark.m-quote {background: #D6E3FF;} .page mark.m-supported {background: #D3F0DF;} .page mark.m-contradicted {background: #FCE1E1;}
+.page mark {color: #17213A; font-weight: 500; padding: .15em .2em; border-radius: 2px;
+            -webkit-box-decoration-break: clone; box-decoration-break: clone;}
 
 @media (max-width: 800px) {
   .band {padding-top: 3.2rem; padding-bottom: 2rem;}
@@ -94,8 +104,8 @@ CSS = """
 HERO = """
 <div class="band"><div class="row">
 <div><h1 class="title">Is the AI's answer true?</h1>
-<p>Add your documents, then paste an answer from any AI or ask a question. You see which parts your
-documents support, and which parts were made up.</p></div>
+<p>Ask a question about your documents. The AI answers, and every claim it makes is checked
+against what your files really say.</p></div>
 <div class="sheet" role="img" aria-label="Example of a checked answer. One claim is supported and one is contradicted.">
 <div class="said"><span class="mark supported">You get 18 days of paid leave.</span>
 <span class="mark contradicted">Unused days carry over to next year.</span></div>
@@ -111,6 +121,13 @@ def get_checker(model_name: str) -> HallucinationChecker:
     settings = Settings()
     settings.nli_model = model_name
     return HallucinationChecker.from_settings(settings)
+
+
+@st.cache_resource(show_spinner="Loading the AI that writes answers. The first run downloads it (about 1 GB).")
+def get_writer(model_name: str):
+    from hallcheck.generator import LocalGenerator
+
+    return LocalGenerator(model_name)
 
 
 @st.cache_resource(show_spinner="Loading the search model...")
@@ -185,21 +202,18 @@ def relevant_passages(answer: str, retriever, split_compound: bool) -> list[dict
 
 
 def ask(question: str, engine: str, retriever, checker) -> dict:
-    from hallcheck.generator import ExtractiveGenerator, Generator
+    from hallcheck.generator import ExtractiveGenerator
     from hallcheck.pipeline import RAGPipeline
 
     def run(generator):
         return RAGPipeline(Settings(), checker=checker, retriever=retriever, generator=generator).ask(question)
 
-    if engine == ENGINE_OFFLINE:
+    if engine == ENGINE_QUOTE:
         return run(ExtractiveGenerator())
     try:
-        return run(Generator(Settings()))
-    except Exception as e:
-        if engine == ENGINE_LLM:
-            raise RuntimeError(
-                f"The AI model did not respond. Start it, or check the LLM settings in .env. Details: {e}"
-            ) from e
+        return run(get_writer(Settings().local_llm))
+    except Exception:
+        logging.exception("The answer model failed, so the app is quoting the documents instead")
         out = run(ExtractiveGenerator())
         out["fell_back"] = True
         return out
@@ -218,20 +232,72 @@ def headline(result) -> str:
     return f"{bad} of {total} claim{'s' if total != 1 else ''} {'needs' if bad == 1 else 'need'} a second look"
 
 
-def claim_html(claim) -> str:
-    esc = html.escape
-    body = f'<div class="tag t-{claim.verdict}">{LABELS[claim.verdict]}</div><div class="text">{esc(claim.claim)}</div>'
-    if claim.verdict != SKIPPED:
-        if claim.missing_numbers:
-            body += f'<div class="why">{esc(", ".join(claim.missing_numbers))} is not in the matching passages.</div>'
-        elif claim.verdict == CONTRADICTED:
-            body += '<div class="why">Your documents say something different.</div>'
-        elif claim.verdict == UNSUPPORTED:
-            body += '<div class="why">Nothing in your documents backs this up. This is the closest passage.</div>'
-        if claim.evidence:
-            source = f'<span class="file">{esc(claim.evidence_source)}</span>' if claim.evidence_source else ""
-            body += f'<div class="quote">{esc(claim.evidence)}{source}</div>'
-    return f'<div class="claim">{body}</div>'
+def proof_sentence(claim, passages: list[dict]) -> str:
+    """The one sentence to highlight for a claim.
+
+    A supported claim points into the evidence the model accepted. For a contradicted
+    claim the clearest sentence can sit just outside that evidence, so search the whole
+    file, and favour one that counts the same thing ("12 days" against "10 days").
+    """
+    wanted = keywords(claim.claim)
+
+    def units(text: str) -> set[str]:
+        return set(re.findall(r"\d[\d,.]*\s+([a-z]+)", text.lower()))
+
+    def closeness(sentence: str) -> float:
+        found = keywords(sentence)
+        same_unit = 0.15 if units(claim.claim) & units(sentence) else 0.0
+        return len(wanted & found) / max(1, len(wanted | found)) + same_unit
+
+    sentences = split_sentences(claim.evidence)
+    if claim.verdict == CONTRADICTED:
+        for passage in passages:
+            if passage["source"] == claim.evidence_source:
+                sentences += split_sentences(passage["text"])
+    return max(sentences, key=closeness, default="")
+
+
+def claim_note(number: int, claim) -> str:
+    """One line under the answer saying why a claim got its mark."""
+    if claim.missing_numbers:
+        why = f"{', '.join(claim.missing_numbers)} is not in the matching passages."
+    elif claim.verdict == CONTRADICTED:
+        why = "Your document says something different."
+    elif claim.verdict == UNSUPPORTED:
+        why = "Nothing in your documents backs this up."
+    else:
+        why = "Your document says the same."
+    return (
+        f'<div class="note-row"><span class="num n-{claim.verdict}">{number}</span>'
+        f'<div><b class="t-{claim.verdict}">{LABELS[claim.verdict]}.</b> {html.escape(why)}</div></div>'
+    )
+
+
+def proof_pages(numbered: list, passages: list[dict]) -> str:
+    """Each file's passages, with the sentence behind each verdict highlighted and numbered."""
+    proof: dict[tuple[str, str], list] = {}
+    for number, claim in numbered:
+        if claim.verdict in (SUPPORTED, CONTRADICTED):
+            proof.setdefault((claim.evidence_source, proof_sentence(claim, passages)), []).append((number, claim.verdict))
+    files: dict[str, list[str]] = {}
+    seen = set()
+    for passage in sorted(passages, key=lambda p: p["id"]):
+        source, sentences = passage["source"], split_sentences(passage["text"])
+        if not any((source, s) in proof for s in sentences):
+            continue
+        for sentence in sentences:
+            if (source, sentence) in seen:
+                continue  # overlapping chunks repeat sentences
+            seen.add((source, sentence))
+            text = html.escape(sentence)
+            for number, verdict in proof.get((source, sentence), [])[:1]:
+                tags = "".join(f'<span class="num n-{v}">{n}</span>' for n, v in proof[(source, sentence)])
+                text = f'<mark class="m-{verdict}">{tags}{text}</mark>'
+            files.setdefault(source, []).append(text)
+    return "".join(
+        f'<div class="page"><div class="name">{html.escape(f)}</div><div class="body">{" ".join(t)}</div></div>'
+        for f, t in files.items()
+    )
 
 
 def summary_html(result) -> str:
@@ -243,52 +309,81 @@ def summary_html(result) -> str:
     return f'<div class="bar" aria-hidden="true">{bar}</div><div class="key">{key}</div>' if shown else ""
 
 
+def show_quotes(out: dict) -> None:
+    """No AI wrote an answer, so show the passages with the matching sentences highlighted.
+
+    There is no verdict here: a quote always matches the file it came from.
+    """
+    answer = re.sub(r"\s*\[\d+\]", "", out["answer"])
+    shown, cards, files = set(), [], []
+    for chunk in out["chunks"]:
+        sentences = split_sentences(chunk["text"])
+        matches = {s for s in sentences if word_count(s) >= 4 and s in answer}
+        if not matches - shown:
+            continue  # nothing new here: overlapping chunks repeat sentences
+        shown |= matches
+        if chunk["source"] not in files:
+            files.append(chunk["source"])
+        text = " ".join(f'<mark class="m-quote">{html.escape(s)}</mark>' if s in matches else html.escape(s) for s in sentences)
+        cards.append(
+            f'<div class="page"><div class="name">{html.escape(chunk["source"])}</div><div class="body">{text}</div></div>'
+        )
+    if not cards:
+        st.markdown(
+            '<div class="verdict" role="status">Your documents do not mention this</div>'
+            '<div class="meta">Try different words, or add a document that covers it.</div>',
+            unsafe_allow_html=True,
+        )
+        return
+    where = files[0] if len(files) == 1 else f"{len(files)} documents"
+    offline = " The AI model could not load, so there is no written answer to check." if out.get("fell_back") else ""
+    weak = " It is a weak match, so check that it answers your question." if out["retrieval"]["low_confidence"] else ""
+    st.markdown(
+        f'<div class="verdict" role="status">Found in {html.escape(where)}</div>'
+        f'<div class="meta">The highlighted sentences match your question.{offline}{weak}</div>'
+        f'<div class="pages">{"".join(cards)}</div>',
+        unsafe_allow_html=True,
+    )
+
+
 def show_result(saved: dict) -> None:
     result, out = saved["check"], saved.get("rag")
     quoted = bool(out) and "offline" in out["engine"]
     if quoted:
-        # A quote always matches its own source, so a "supported" verdict would mean nothing here.
-        title = "Closest match in your documents" if result.checked else "Your documents do not mention this"
-        note = "These sentences are quoted from your files. No AI wrote an answer, so there was nothing to fact-check."
-        summary = f'<div class="verdict" role="status">{title}</div><div class="meta">{note}</div>'
-    else:
-        writer = f"Answer written by {html.escape(out['engine'])}. " if out else ""
-        summary = (
-            f'<div class="verdict" role="status">{headline(result)}</div>'
-            f'<div class="meta">{writer}Checked in {result.latency_ms:,.0f} ms.</div>' + summary_html(result)
-        )
-    st.markdown(summary, unsafe_allow_html=True)
+        show_quotes(out)
+        return
+    writer = f"Answer written by {html.escape(out['engine'])}. " if out else ""
+    st.markdown(
+        f'<div class="verdict" role="status">{headline(result)}</div>'
+        f'<div class="meta">{writer}Checked in {result.latency_ms:,.0f} ms.</div>' + summary_html(result),
+        unsafe_allow_html=True,
+    )
     if out and result.checked and out["retrieval"]["low_confidence"]:
         st.caption("This is a weak match, so read the passage to make sure it answers your question.")
-    if quoted:
-        for claim in result.checked:
-            source = f'<span class="file">{html.escape(claim.evidence_source)}</span>' if claim.evidence_source else ""
-            st.markdown(
-                f'<div class="claim"><div class="text">{html.escape(claim.claim)}</div>{source}</div>',
-                unsafe_allow_html=True,
-            )
-        with st.expander("Full passages"):
-            for chunk in out["chunks"]:
-                st.text(f"{chunk['source']}\n{chunk['text']}")
-        return
 
-    answer_col, claims_col = st.columns(2, gap="large")
+    numbered = list(enumerate(result.checked, 1))
+    numbers = {id(c): n for n, c in numbered}
+    marked = []
+    for c in result.claims:
+        tag = f'<span class="num n-{c.verdict}">{numbers[id(c)]}</span>' if id(c) in numbers else ""
+        marked.append(f'<span class="mark {c.verdict}">{html.escape(c.claim)}</span>{tag}')
+
+    answer_col, proof_col = st.columns(2, gap="large")
     with answer_col:
-        marked = " ".join(f'<span class="mark {c.verdict}">{html.escape(c.claim)}</span>' for c in result.claims)
-        st.markdown(f'<div class="part-title">The answer</div><div class="answer">{marked}</div>', unsafe_allow_html=True)
-        if out:
-            with st.expander("Passages used to write the answer"):
-                for i, chunk in enumerate(out["chunks"], 1):
-                    st.markdown(f"**[{i}]**")
-                    st.text(f"{chunk['source']}\n{chunk['text']}")
+        st.markdown(
+            f'<div class="part-title">The answer</div><div class="answer">{" ".join(marked)}</div>'
+            + "".join(claim_note(n, c) for n, c in numbered),
+            unsafe_allow_html=True,
+        )
         st.download_button(
             "Download report", json.dumps(result.to_dict(), indent=2), "hallucination_check.json", "application/json"
         )
-    with claims_col:
-        order = {CONTRADICTED: 0, UNSUPPORTED: 1, SUPPORTED: 2, SKIPPED: 3}
-        claims = sorted(result.claims, key=lambda c: order[c.verdict])  # problems first
+    with proof_col:
+        pages = proof_pages(numbered, saved["passages"])
+        if not pages:
+            pages = '<div class="meta">No sentence in your documents supports or contradicts this answer.</div>'
         st.markdown(
-            '<div class="part-title">What your documents say</div>' + "".join(claim_html(c) for c in claims),
+            f'<div class="part-title">What your documents say</div><div class="pages">{pages}</div>',
             unsafe_allow_html=True,
         )
 
@@ -342,20 +437,21 @@ with docs_col, st.container(key="docs"):
 signature = fingerprint(documents)
 
 answer_key, question_key = f"answer_{use_samples}", f"question_{use_samples}"
-st.session_state.setdefault("mode", CHECK)
+st.session_state.setdefault("mode", ASK)
 st.session_state.setdefault(answer_key, SAMPLE_ANSWER if use_samples else "")
 st.session_state.setdefault(question_key, SAMPLE_QUESTION if use_samples else "")
 
 with task_col, st.container(key="task"):
-    st.subheader("2. Check or ask")
-    mode = st.segmented_control("Mode", [CHECK, ASK], key="mode", required=True, label_visibility="collapsed")
+    st.subheader("2. Ask or check")
+    mode = st.segmented_control("Mode", [ASK, CHECK], key="mode", required=True, label_visibility="collapsed")
     with st.form("task", border=False):
         if mode == ASK:
             text = st.text_input(
                 "Type a question about your documents", key=question_key,
                 placeholder="Example: Do unused leave days carry over to next year?",
             )
-            submitted = st.form_submit_button("Ask and check", type="primary", disabled=not documents)
+            submitted = st.form_submit_button("Ask", type="primary", disabled=not documents)
+            st.caption("The AI runs inside this app. Your documents are not sent to any outside AI service.")
         else:
             text = st.text_area(
                 "Paste an answer you got from an AI", key=answer_key,
@@ -367,8 +463,8 @@ with task_col, st.container(key="task"):
 
     with st.expander("Settings"):
         engine = st.radio(
-            "Who writes the answers", [ENGINE_AUTO, ENGINE_LLM, ENGINE_OFFLINE],
-            help=f"Automatic uses {defaults.llm_model} when it is reachable, and quotes your documents when it is not.",
+            "Who writes the answers", [ENGINE_AI, ENGINE_QUOTE],
+            help=f"The AI model is {defaults.local_llm}. It is small, so it can make mistakes, which the check looks for.",
         )
         model_name = st.selectbox(
             "Checking model",
@@ -406,9 +502,10 @@ if submitted:
                 retriever = get_retriever(documents, signature)
                 if mode == ASK:
                     out = ask(text, engine, retriever, checker)
-                    saved = {"check": out["check"], "rag": out}
+                    saved = {"check": out["check"], "rag": out, "passages": out["chunks"]}
                 else:
-                    saved = {"check": checker.check(text, relevant_passages(text, retriever, split))}
+                    passages = relevant_passages(text, retriever, split)
+                    saved = {"check": checker.check(text, passages), "passages": passages}
             st.session_state["result"] = {**saved, "for": (signature, mode)}
         except Exception as e:
             st.error(f"The check could not finish. {e}")

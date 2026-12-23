@@ -4,6 +4,8 @@ Also includes `ExtractiveGenerator`, an offline fallback that stitches the most
 relevant source sentences into an answer with citations (no LLM server needed).
 """
 
+import re
+import threading
 import time
 
 from .config import Settings
@@ -29,7 +31,7 @@ class Generator:
         self.name = f"LLM ({self.settings.llm_model})"
         self.client = OpenAI(base_url=self.settings.llm_base_url, api_key=self.settings.llm_api_key, timeout=120)
 
-    def chat(self, messages: list[dict], temperature: float = 0.2, max_tokens: int = 512) -> tuple[str, dict]:
+    def chat(self, messages: list[dict], temperature: float = 0.2, max_tokens: int = 1500) -> tuple[str, dict]:
         """Send messages, return (text, info) where info has latency and token usage."""
         start = time.perf_counter()
         response = self.client.chat.completions.create(
@@ -49,7 +51,62 @@ class Generator:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": f"Context:\n{build_context(chunks)}\n\nQuestion: {question}"},
         ]
-        return self.chat(messages, temperature=temperature)
+        text, info = self.chat(messages, temperature=temperature)
+        if not text:
+            raise RuntimeError("The AI model returned an empty answer.")
+        # Some models write bold text and citations like 【1†source】. Tidy both so claims read cleanly.
+        text = re.sub(r"【(\d+)[^】]*】", r"[\1]", text).replace("**", "")
+        return text, info
+
+
+class LocalGenerator:
+    """Writes answers with a small open model running in this process.
+
+    No API, key or separate server. The weights are downloaded once, then read from disk.
+    """
+
+    PROMPT = (
+        "Answer the question using only the text you are given. Write 1 to 3 short, complete sentences. "
+        "If the text does not contain the answer, say that the documents do not mention it."
+    )
+
+    def __init__(self, model_name: str, device: str = "auto"):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        if device == "auto":
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.torch, self.device = torch, device
+        self.name = model_name.split("/")[-1]
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        # bfloat16 halves the memory, which matters on small GPUs and free servers.
+        self.model = AutoModelForCausalLM.from_pretrained(model_name).to(device=device, dtype=torch.bfloat16).eval()
+        self._lock = threading.Lock()  # one answer at a time when visitors share the model
+
+    def answer(self, question: str, chunks: list[dict], temperature: float = 0.0) -> tuple[str, dict]:
+        start = time.perf_counter()
+        context = "\n\n".join(c["text"] for c in chunks)
+        prompt = self.tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": self.PROMPT},
+                {"role": "user", "content": f"Text:\n{context}\n\nQuestion: {question}"},
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        inputs = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(self.device)
+        used = inputs["input_ids"].shape[1]
+        with self._lock, self.torch.inference_mode():
+            output = self.model.generate(**inputs, max_new_tokens=200, do_sample=False)
+        text = self.tokenizer.decode(output[0][used:], skip_special_tokens=True).replace("**", "").strip()
+        if not text:
+            raise RuntimeError("The AI model returned an empty answer.")
+        info = {
+            "latency_ms": (time.perf_counter() - start) * 1000,
+            "prompt_tokens": used,
+            "completion_tokens": output.shape[1] - used,
+        }
+        return text, info
 
 
 class ExtractiveGenerator:

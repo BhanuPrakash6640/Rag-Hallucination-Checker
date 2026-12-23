@@ -34,7 +34,10 @@ class Settings:
     # Warn in the UI when the best retrieved chunk scores below this cosine similarity.
     min_retrieval_score: float = field(default_factory=lambda: _env("MIN_RETRIEVAL_SCORE", 0.25))
 
-    # Answer-writing LLM (any OpenAI-compatible server)
+    # Answer writer for the web app. Runs inside the app itself: no API, key or server.
+    local_llm: str = field(default_factory=lambda: _env("LOCAL_LLM", "Qwen/Qwen2.5-0.5B-Instruct"))
+
+    # Optional LLM server for ask.py and the evaluate.py judge (any OpenAI-compatible server)
     llm_base_url: str = field(default_factory=lambda: _env("LLM_BASE_URL", "http://localhost:11434/v1"))
     llm_api_key: str = field(default_factory=lambda: _env("LLM_API_KEY", "ollama"))
     llm_model: str = field(default_factory=lambda: _env("LLM_MODEL", "llama3.2:3b"))
