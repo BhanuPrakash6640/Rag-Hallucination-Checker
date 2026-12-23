@@ -31,6 +31,8 @@ class Settings:
     chunk_size: int = field(default_factory=lambda: _env("CHUNK_SIZE", 120))  # words
     chunk_overlap: int = field(default_factory=lambda: _env("CHUNK_OVERLAP", 30))  # words
     top_k: int = field(default_factory=lambda: _env("TOP_K", 4))
+    # Warn in the UI when the best retrieved chunk scores below this cosine similarity.
+    min_retrieval_score: float = field(default_factory=lambda: _env("MIN_RETRIEVAL_SCORE", 0.25))
 
     # Answer-writing LLM (any OpenAI-compatible server)
     llm_base_url: str = field(default_factory=lambda: _env("LLM_BASE_URL", "http://localhost:11434/v1"))

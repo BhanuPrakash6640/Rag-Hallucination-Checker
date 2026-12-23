@@ -37,10 +37,10 @@ class ClaimResult:
         """0 = clearly supported, 1 = clearly hallucinated. Used for threshold tuning."""
         if self.verdict == SKIPPED:
             return 0.0
-        risk = 1.0 - self.entailment
         if self.missing_numbers:
-            risk = max(risk, 0.9)
-        return round(risk, 4)
+            # A deterministic rule violation must stay flagged at ANY tuned threshold.
+            return 1.0
+        return round(1.0 - self.entailment, 4)
 
 
 @dataclass
@@ -190,7 +190,10 @@ class HallucinationChecker:
         elif c >= self.contra_threshold:
             verdict, wi, reason = CONTRADICTED, best_c_wi, "evidence says something different"
         else:
-            verdict, wi, reason = UNSUPPORTED, scored[0][0], "no passage supports the claim"
+            # Report the highest-entailment window (scored[0] is the top-ranked one,
+            # which is not always the same window once scores are in).
+            wi = max(scored, key=lambda x: x[1]["entailment"])[0]
+            verdict, reason = UNSUPPORTED, "no passage supports the claim"
 
         missing = missing_numbers(claim.text, all_evidence) if self.check_numbers else []
         if missing:

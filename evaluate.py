@@ -25,8 +25,10 @@ from pathlib import Path
 
 from tqdm import tqdm
 
+from hallcheck.claims import extract_claims
 from hallcheck.config import Settings
-from hallcheck.metrics import auroc, best_threshold, binary_metrics, percentile
+from hallcheck.metrics import auroc, best_threshold, binary_metrics, bootstrap_ci, percentile
+from hallcheck.numbers import missing_numbers
 
 TASKS = ["QA", "Summary", "Data2txt"]
 
@@ -95,6 +97,22 @@ def run_checker(examples: list[dict], checker) -> list[dict]:
     return rows
 
 
+def run_numbers(examples: list[dict]) -> list[dict]:
+    """Rule-only baseline: flag an answer if any claim has a number absent from the source."""
+    rows = []
+    for ex in tqdm(examples, desc="number-check"):
+        start = time.perf_counter()
+        claims = [c for c in extract_claims(ex["response"]) if not c.skipped]
+        flagged = [c.text for c in claims if missing_numbers(c.text, ex["evidence"])]
+        latency_ms = (time.perf_counter() - start) * 1000
+        rows.append({
+            **{k: ex[k] for k in ("id", "task", "model", "label", "spans")},
+            "pred": bool(flagged), "risk": 1.0 if flagged else 0.0,
+            "latency_ms": latency_ms, "flagged": flagged,
+        })
+    return rows
+
+
 def run_judge(examples: list[dict], judge) -> list[dict]:
     rows = []
     for ex in tqdm(examples, desc="llm-judge"):
@@ -118,7 +136,11 @@ def summarize(rows: list[dict], pred_key: str = "pred") -> dict:
     out = binary_metrics(y, [r[pred_key] for r in rows])
     out["auroc"] = auroc(y, [r["risk"] for r in rows])
     out["n"] = len(rows)
-    out["hallucination_rate"] = sum(y) / max(1, len(y))
+    rate = sum(y) / max(1, len(y))
+    out["hallucination_rate"] = rate
+    # Trivial reference points so F1 is not read in a vacuum.
+    out["all_positive_f1"] = 2 * rate / (1 + rate) if rate else 0.0
+    out["majority_accuracy"] = max(rate, 1 - rate)
     return out
 
 
@@ -130,7 +152,7 @@ def fmt(m: dict) -> str:
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data-dir", default="data/RAGTruth/dataset")
-    p.add_argument("--method", choices=["checker", "judge"], default="checker")
+    p.add_argument("--method", choices=["checker", "numbers", "judge"], default="checker")
     p.add_argument("--split", default="test")
     p.add_argument("--tasks", nargs="+", default=TASKS, choices=TASKS)
     p.add_argument("--limit", type=int, default=300, help="number of test answers (0 = all 2700)")
@@ -163,6 +185,8 @@ def main():
                 r["pred_tuned"] = r["risk"] >= thr
             report["tuned_threshold"] = thr
             report["tuned_train_f1"] = train_f1
+    elif args.method == "numbers":
+        rows = run_numbers(test)
     else:
         from hallcheck.generator import Generator
         from hallcheck.judge import LLMJudge
@@ -186,11 +210,23 @@ def main():
     lat = [r["latency_ms"] for r in rows]
     report["latency_ms"] = {"mean": sum(lat) / len(lat), "p50": percentile(lat, 50), "p95": percentile(lat, 95)}
 
+    # Bootstrap confidence intervals on the headline overall numbers.
+    pred_key = "pred_tuned" if rows and "pred_tuned" in rows[0] else "pred"
+    report["overall_ci95"] = bootstrap_ci(
+        [r["label"] for r in rows], [r[pred_key] for r in rows], [r["risk"] for r in rows]
+    )
+
     # print
-    print(f"\n=== {args.method} ({report.get('nli_model') or report.get('judge_model')}) ===")
+    model_label = report.get("nli_model") or report.get("judge_model") or "rule: number check only"
+    print(f"\n=== {args.method} ({model_label}) ===")
     print("Overall (default rules):   " + fmt(report["overall"]))
     if "overall_tuned" in report:
         print(f"Overall (tuned thr={report['tuned_threshold']:.3f}): " + fmt(report["overall_tuned"]))
+    ci = report["overall_ci95"]
+    print(f"95% bootstrap CI: F1 [{ci['f1_ci95'][0]:.3f}, {ci['f1_ci95'][1]:.3f}], "
+          f"AUROC [{ci['auroc_ci95'][0]:.3f}, {ci['auroc_ci95'][1]:.3f}]")
+    print(f"Trivial baselines: all-positive F1={report['overall']['all_positive_f1']:.3f}, "
+          f"majority accuracy={report['overall']['majority_accuracy']:.3f}")
     for t, m in report["per_task"].items():
         print(f"  {t:<9}" + fmt(m))
     l = report["latency_ms"]

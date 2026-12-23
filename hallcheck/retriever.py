@@ -33,16 +33,21 @@ class Retriever:
     # ---------- building ----------
     def build(self, docs_dir: str | None = None) -> int:
         """Read documents, chunk them, embed the chunks and save the index. Returns chunk count."""
+        self.build_from_documents(load_documents(docs_dir or self.settings.docs_dir))
+        self.save()
+        return len(self.chunks)
+
+    def build_from_documents(self, documents: list[dict]) -> int:
+        """Index [{"source", "text"}] in memory only. Nothing is written to disk."""
         import faiss
 
         s = self.settings
-        documents = load_documents(docs_dir or s.docs_dir)
         self.chunks = chunk_documents(documents, s.chunk_size, s.chunk_overlap)
+        if not self.chunks:
+            raise ValueError("The documents have no sentences to search.")
         vectors = self._embed([c["text"] for c in self.chunks])
-
         self.index = faiss.IndexFlatIP(vectors.shape[1])  # inner product = cosine on normalized vectors
         self.index.add(vectors)
-        self.save()
         return len(self.chunks)
 
     def save(self) -> None:

@@ -2,6 +2,8 @@
 
 This document presents a visual walkthrough of the **RAG Hallucination Checker** interactive web application ([Streamlit](http://localhost:8501)), illustrating its dual modes of operation: independent answer verification and real-time end-to-end RAG verification.
 
+> **Note:** the web app has since been redesigned as a single page where visitors add their own documents. The screenshots and layout described below show the earlier version. The checking steps are the same.
+
 ---
 
 ## 1. Mode 1: Check Any Answer (Stand-alone Claim Verification)
@@ -26,7 +28,7 @@ In this mode, users can paste arbitrary source context alongside an AI-generated
 
 ## 2. Mode 2: Ask the Documents (Full End-to-End RAG Pipeline)
 
-In this mode, the application functions as a full RAG system over company policy files (`data/docs`), integrating dense vector retrieval, local LLM generation, and automated claim-by-claim verification.
+In this mode, the application functions as a full RAG system over company policy files (`data/docs`), integrating dense vector retrieval, local LLM generation, and automated claim-by-claim verification. The **Answer engine** selector offers *Auto* (LLM with automatic offline extractive fallback), *LLM only*, and *Offline extractive (no LLM)*. When the best retrieved chunk's similarity is below `MIN_RETRIEVAL_SCORE` (default 0.25), the UI shows a low-retrieval-confidence warning.
 
 ![Tab 2: Ask the Documents](docs/screenshots/02_ask_documents.png)
 
@@ -34,7 +36,7 @@ In this mode, the application functions as a full RAG system over company policy
 1. **Dense Retrieval:**
    - User queries are encoded using `sentence-transformers/all-MiniLM-L6-v2` and searched across FAISS vector indexes.
 2. **Local Generation:**
-   - Context-grounded generation is performed using `llama3.2:3b` hosted locally on Ollama.
+   - Context-grounded generation is performed using `llama3.2:3b` hosted locally on Ollama (or any OpenAI-compatible LLM set in `.env`). If the LLM is unreachable, Auto mode falls back to the deterministic extractive answerer, which selects the most relevant source sentences and keeps citation markers like `[1]`.
 3. **Live Verification:**
    - Every generated sentence is verified against retrieved source passages in real time before presentation.
 4. **Latency Profiling:**
@@ -46,6 +48,9 @@ In this mode, the application functions as a full RAG system over company policy
 
 The sidebar enables real-time tuning and model experimentation:
 - **NLI Model Selector:** Seamlessly switch between `cross-encoder/nli-deberta-v3-xsmall`, `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli`, and `DeBERTa-v3-large`.
-- **Support Threshold Slider:** Adjust the entailment probability required to accept a claim as supported.
+- **Support / Contradiction Threshold Sliders:** Adjust the probabilities required to accept a claim as supported or contradicted.
 - **Rule Checkers:** Toggle deterministic number validation and compound sentence segmentation.
+- **Index Status:** Shows the number of indexed chunks, source files, and embed model from `data/index/chunks.json`.
+- **Documents Tab:** List files in `data/docs`, upload new `.txt`/`.md`/`.pdf` documents, and rebuild the FAISS index from the browser. The pipeline cache is cleared automatically after a rebuild.
+- **Report Export:** Download any claim-level check as JSON (`to_dict()`), including verdicts, probabilities, evidence, missing numbers and reasons.
 

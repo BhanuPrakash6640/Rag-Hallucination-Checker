@@ -58,17 +58,20 @@ The first run downloads the NLI model (~700 MB) and embedding model (~90 MB) fro
 ## 2. Run it
 
 ```bash
-python -m pytest              # 14 quick tests, no downloads needed
+python -m pytest              # 29 quick tests, no downloads needed
 python build_index.py         # index the sample documents in data/docs
 streamlit run app.py          # open the demo in your browser
 python ask.py "How many paid leave days do I get?"   # or use the terminal
 ```
 
-The demo has two tabs:
-- **Check any answer:** paste any source text and any AI answer. No LLM required, so this works right after install.
-- **Ask the documents:** full RAG chatbot over `data/docs` with every answer checked live.
+The web app is one page:
+1. **Add your documents:** upload PDF, Word, `.txt` or `.md` files, or paste text. They stay in memory for your browser session, are not saved to disk, and are not shared with other visitors. A set of sample HR policies is there for a quick try.
+2. **Ask a question or check an answer:** ask about your documents, or paste an answer you got from any AI. Questions use the LLM set in `.env`; if it is not reachable, the app quotes the best-matching sentences instead. If that LLM is a cloud one (Groq, OpenAI), the retrieved passages are sent to it.
+3. **Read the result:** each claim is marked as supported, contradicted or not in your documents, with the passage it was compared to.
 
-To use your own documents, put `.txt`, `.md` or `.pdf` files in a folder and run `python build_index.py --docs your_folder`.
+On Windows, `start.bat` starts the app and opens the browser.
+
+`build_index.py` and `ask.py` still work on a folder: `python build_index.py --docs your_folder`.
 
 ## 3. Evaluate it (the part that makes this a real project)
 
@@ -80,6 +83,9 @@ git clone https://github.com/ParticleMedia/RAGTruth.git data/RAGTruth
 # your checker: 300 test answers, threshold tuned on 300 train answers
 python evaluate.py --method checker --limit 300 --tune 300
 
+# rule-only ablation: flag claims whose numbers are absent from the source (no ML model)
+python evaluate.py --method numbers --limit 300
+
 # try a faster or a stronger NLI model
 python evaluate.py --method checker --limit 300 --tune 300 --nli-model cross-encoder/nli-deberta-v3-xsmall
 python evaluate.py --method checker --limit 300 --tune 300 --nli-model MoritzLaurer/DeBERTa-v3-large-mnli-fever-anli-ling-wanli
@@ -88,17 +94,19 @@ python evaluate.py --method checker --limit 300 --tune 300 --nli-model MoritzLau
 python evaluate.py --method judge --limit 300 --price-in 0.15 --price-out 0.60
 ```
 
-Each run prints precision, recall, F1, AUROC, per-task scores (QA / Summary / Data2txt), latency (mean, p50, p95), and for the judge, cost per 1,000 answers. Full results are saved in `results/`.
+Each run prints precision, recall, F1, AUROC, a 95% bootstrap confidence interval for F1/AUROC, trivial reference baselines (all-positive F1 and majority-class accuracy), per-task scores (QA / Summary / Data2txt), latency (mean, p50, p95), and for the judge, cost per 1,000 answers. Full results are saved in `results/`.
 
 **Fill this table with your own runs. It is the headline of your report and resume:**
 
 | Method | F1 | AUROC | Latency p50 | Cost / 1k answers |
 |---|---|---|---|---|
-| Number check only (no model) | | | ~1 ms | $0 |
+| Number check only (no model) | 0.421 | 0.622 | 5 ms | $0 |
 | Checker, DeBERTa-xsmall | 0.586 | 0.733 | 225 ms | $0 |
 | Checker, DeBERTa-base | 0.599 | 0.730 | 349 ms | $0 |
 | Checker, DeBERTa-large | 0.600 | 0.755 | 905 ms | $0 |
 | LLM judge (llama3.2:3b via Ollama) | 0.000 | 0.500 | 1185 ms | $0 |
+
+> **Fair-comparison note:** the LLM-judge row is an underpowered local baseline — llama3.2:3b predicted "not hallucinated" for all 300 answers (5 replies failed to parse and were counted as negative), so its accuracy of 0.69 is just the majority class. It does **not** mean LLM judges are useless; rerun with a stronger model (`LLM_MODEL`, `--price-in`, `--price-out`) for a fair accuracy/cost comparison. Also note the 300-answer test sample has a 31% hallucination base rate, so an always-positive classifier already gets F1 = 0.47.
 
 #### Per-Task Performance Breakdown (Tuned Checker)
 
@@ -110,7 +118,7 @@ Each run prints precision, recall, F1, AUROC, per-task scores (QA / Summary / Da
 
 *Hardware: NVIDIA GeForce RTX 3050 Laptop GPU (4 GB VRAM), CUDA 12.4, Intel Core i5-12450H.*
 
-A finding already measured during development: **the number check alone** (no ML model at all) flags answers with **~73% precision** at ~26% recall on 600 RAGTruth test answers, where the base hallucination rate is 34%. Cheap rules catch a meaningful share of hallucinations, which is a good point to discuss in your report.
+A finding reproduced by `python evaluate.py --method numbers --limit 300` (saved in `results/numbers_*.json`): **the number check alone** (no ML model at all) flags answers with **70.0% precision at 30.1% recall** (F1 0.421, AUROC 0.622, p50 4.7 ms) on the same 300-answer test sample whose hallucination rate is 31%. Cheap rules catch a meaningful share of hallucinations, which is a good point to discuss in your report. (The checker now gives missing-number claims risk = 1.0 so a rule violation is never lost when a tuned threshold is applied; the saved results in `results/` with timestamps from 29 Oct predate that small fix.)
 
 ## 4. Error analysis
 
@@ -130,21 +138,22 @@ Analysis of answers from the checker benchmark runs (`results/*_rows.jsonl`) whe
 ```
 hallcheck/
   config.py      all settings (read from .env)
-  loader.py      read .txt/.md/.pdf files, cut into overlapping chunks
+  loader.py      read .txt/.md/.pdf files, cut into overlapping chunks, save uploads
   retriever.py   sentence embeddings + FAISS search
-  generator.py   answer writing with any OpenAI-compatible LLM
+  generator.py   answer writing with any OpenAI-compatible LLM + offline extractive fallback
   claims.py      STEP 1: split answer into claims, skip filler and "I don't know"
   nli.py         STEP 2: NLI model wrapper (entailment / contradiction / neutral)
   numbers.py     STEP 3: catch numbers/dates that are not in the sources
-  verifier.py    the checker: evidence ranking + verdict logic
+  verifier.py    the checker: evidence ranking + verdict logic (missing-number claims get risk 1.0)
   judge.py       LLM-as-judge baseline
-  metrics.py     precision / recall / F1 / AUROC written out by hand
-  pipeline.py    retrieve -> generate -> check
-app.py           Streamlit demo
+  metrics.py     precision / recall / F1 / AUROC / bootstrap CI written out by hand
+  pipeline.py    retrieve -> generate -> check (dependencies injectable for tests)
+app.py           Streamlit demo: check / ask / documents tabs, offline fallback, JSON export
 ask.py           terminal demo
 build_index.py   build the search index
-evaluate.py      RAGTruth benchmark
-tests/           unit tests with a fake NLI model (run in under a second)
+evaluate.py      RAGTruth benchmark: checker, number-only ablation, LLM judge
+tests/           unit tests with fake NLI/generator stubs (run in under a second)
+results/         saved benchmark reports + per-answer JSONL rows
 data/docs/       sample company policy documents (fictional company)
 ```
 
@@ -168,6 +177,6 @@ data/docs/       sample company policy documents (fictional company)
 
 1. Fine-tune the NLI model on RAGTruth's training split and compare to the off-the-shelf model.
 2. Report span-level scores (which exact words are hallucinated), not just answer-level.
-3. Detect retrieval failures: when no chunk is relevant, the answer was doomed before the LLM wrote it.
+3. Detect retrieval failures: the UI already warns when the best matching chunk scores below `MIN_RETRIEVAL_SCORE`; next step is to make the checker abstain or retry retrieval automatically.
 4. Auto-fix: regenerate only the unsupported sentences.
 5. Wrap the checker in a FastAPI endpoint so any chatbot can call it.
